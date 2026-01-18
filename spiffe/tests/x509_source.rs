@@ -54,16 +54,18 @@ mod integration_tests_x509_source {
     }
 
     /// Test metrics recorder that tracks all recorded metrics.
-    #[derive(Debug, Default)]
+    #[derive(Debug)]
     struct TestMetricsRecorder {
         updates: AtomicU64,
         reconnects: AtomicU64,
         errors: Arc<Mutex<HashMap<MetricsErrorKind, u64>>>,
+        update_notify: Arc<tokio::sync::Notify>,
     }
 
     impl MetricsRecorder for TestMetricsRecorder {
         fn record_update(&self) {
             self.updates.fetch_add(1, Ordering::Relaxed);
+            self.update_notify.notify_one();
         }
 
         fn record_reconnect(&self) {
@@ -81,11 +83,21 @@ mod integration_tests_x509_source {
 
     impl TestMetricsRecorder {
         fn new() -> Self {
-            Self::default()
+            Self {
+                updates: AtomicU64::new(0),
+                reconnects: AtomicU64::new(0),
+                errors: Arc::new(Mutex::new(HashMap::new())),
+                update_notify: Arc::new(tokio::sync::Notify::new()),
+            }
         }
 
         fn update_count(&self) -> u64 {
             self.updates.load(Ordering::Relaxed)
+        }
+
+        /// Returns a handle to the update notification.
+        fn update_notify(&self) -> Arc<tokio::sync::Notify> {
+            Arc::clone(&self.update_notify)
         }
     }
 
@@ -345,6 +357,7 @@ mod integration_tests_x509_source {
     #[ignore = "requires running SPIFFE Workload API"]
     async fn test_metrics_recorder() -> Result<(), Box<dyn Error>> {
         let metrics = Arc::new(TestMetricsRecorder::new());
+        let update_notify = metrics.update_notify();
 
         let source = X509SourceBuilder::new()
             .metrics(metrics.clone())
@@ -354,12 +367,16 @@ mod integration_tests_x509_source {
         // Trigger an update by getting the SVID
         let _svid = source.svid()?;
 
-        // Wait a bit for any background updates
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Wait for an update to be recorded (initial sync should record an update)
+        // Use timeout to prevent hanging if no update occurs
+        let update_recorded =
+            tokio::time::timeout(Duration::from_secs(2), update_notify.notified())
+                .await
+                .is_ok();
 
         // Should have recorded at least one update (initial sync)
         assert!(
-            metrics.update_count() > 0,
+            update_recorded && metrics.update_count() > 0,
             "Should have recorded at least one update"
         );
 
@@ -585,7 +602,7 @@ mod integration_tests_x509_source {
     #[ignore = "requires running SPIFFE Workload API"]
     async fn test_updated_after_shutdown() {
         let source = get_source().await;
-        let updates = source.updated();
+        let mut updates = source.updated();
 
         // Shutdown the source
         source.shutdown().await;
@@ -594,8 +611,20 @@ mod integration_tests_x509_source {
         // But we can't receive new updates
         let seq_before = updates.last();
 
-        // Wait a bit - no new updates should come
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Verify immediately that sequence hasn't changed
+        let seq_immediate = updates.last();
+        assert_eq!(
+            seq_before, seq_immediate,
+            "Sequence should not change immediately after shutdown"
+        );
+
+        // Use a timeout to verify no updates come after shutdown
+        // If changed() completes, that means an update occurred (which shouldn't happen)
+        let update_occurred = tokio::time::timeout(Duration::from_millis(100), updates.changed())
+            .await
+            .is_ok();
+
+        assert!(!update_occurred, "No updates should occur after shutdown");
 
         let seq_after = updates.last();
         assert_eq!(
